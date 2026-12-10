@@ -137,6 +137,41 @@ const generateMessageId = () => {
   return `msg-${Date.now()}-${messageIdCounter}`;
 };
 
+// The answers are written by the model, and the model reads documents and
+// questions it did not choose: its markdown is not trusted.
+// - Links open in a new tab with no referrer and no access to this window.
+// - Images are never loaded. `![](https://site/?q=...)` would make the browser
+//   send a request, carrying whatever the model was led to put in the URL, as
+//   soon as the answer appears. The image is shown as a link the person can
+//   choose to open.
+const SafeLink = ({ node, href, children, ...props }) => (
+  <a
+    {...props}
+    href={href}
+    target="_blank"
+    rel="noopener noreferrer nofollow"
+    className="text-purple-300 underline break-all"
+  >
+    {children}
+  </a>
+);
+
+SafeLink.propTypes = {
+  node: PropTypes.object,
+  href: PropTypes.string,
+  children: PropTypes.node,
+};
+
+const ImageAsLink = ({ src, alt }) =>
+  src ? (
+    <SafeLink href={src}>{alt ? `[imagem: ${alt}]` : '[imagem]'}</SafeLink>
+  ) : null;
+
+ImageAsLink.propTypes = {
+  src: PropTypes.string,
+  alt: PropTypes.string,
+};
+
 const CodeComponent = ({node, inline, className, children, ...props}) => {
   const match = /language-(\w+)/.exec(className || '');
   const codeString = Array.isArray(children) ? String(children).replace(/\n$/, '') : String(children);
@@ -381,8 +416,11 @@ const ChatWindow = ({ onClose }) => {
                 : 'bg-gray-800/50 text-gray-100 border border-gray-700/50'
             }`}>
               <ReactMarkdown
+                skipHtml
                 components={{
-                  code: CodeComponent
+                  code: CodeComponent,
+                  a: SafeLink,
+                  img: ImageAsLink,
                 }}
               >
                 {msg.content}

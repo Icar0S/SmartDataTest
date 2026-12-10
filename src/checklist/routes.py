@@ -1,5 +1,6 @@
 """Flask routes for Checklist Support QA."""
 
+import io
 import os
 from datetime import datetime
 from pathlib import Path
@@ -7,7 +8,9 @@ from pathlib import Path
 from flask import Blueprint, g, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 
+from errors import internal_error
 from limiter import limit_for, limiter
+from ownership import current_owner
 
 from .models import run_to_dict, template_to_dict
 from .reports import generate_markdown_report, generate_pdf_report
@@ -29,6 +32,75 @@ storage = ChecklistStorage(STORAGE_PATH)
 
 # Load template once at startup
 TEMPLATE = load_template()
+ITEM_IDS = frozenset(item.id for dim in TEMPLATE.dimensions for item in dim.items)
+
+# Bounds on what a client may store or have rendered into a report. Without
+# them a run file, and each report, grew with whatever the request carried.
+_MAX_MARKS = 500
+_MAX_TEXT = 500
+_MAX_RECOMMENDATIONS = 20
+_MAX_RECOMMENDATION_TEXT = 4000
+_MAX_SOURCES = 10
+_METADATA_FIELDS = (
+    "tester_name",
+    "test_environment",
+    "browser_platform",
+    "test_duration",
+    "additional_notes",
+)
+
+
+def _owned_run(run_id):
+    """The run, if it belongs to the account making the request."""
+    if not storage.owned_by(run_id, current_owner()):
+        return None
+    return storage.get_run(run_id)
+
+
+def _validated_metadata(metadata):
+    """Metadata as stored, or an error message."""
+    if metadata is None:
+        return None, None
+    if not isinstance(metadata, dict):
+        return None, "metadata must be an object"
+    clean = {}
+    for field in _METADATA_FIELDS:
+        value = metadata.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > _MAX_TEXT:
+            return None, f"metadata.{field} must be text of at most {_MAX_TEXT} characters"
+        clean[field] = value
+    return clean, None
+
+
+def _validated_recommendations(recommendations):
+    """Recommendations to render into a report, or an error message."""
+    if recommendations is None:
+        return [], None
+    if not isinstance(recommendations, list) or len(recommendations) > _MAX_RECOMMENDATIONS:
+        return None, f"recommendations must be a list of at most {_MAX_RECOMMENDATIONS} items"
+    clean = []
+    for rec in recommendations:
+        if not isinstance(rec, dict):
+            return None, "each recommendation must be an object"
+        title, content = rec.get("title", ""), rec.get("content", "")
+        sources = rec.get("sources", [])
+        if not isinstance(title, str) or len(title) > _MAX_TEXT:
+            return None, f"recommendation title must be text of at most {_MAX_TEXT} characters"
+        if not isinstance(content, str) or len(content) > _MAX_RECOMMENDATION_TEXT:
+            return None, (
+                "recommendation content must be text of at most "
+                f"{_MAX_RECOMMENDATION_TEXT} characters"
+            )
+        if (
+            not isinstance(sources, list)
+            or len(sources) > _MAX_SOURCES
+            or not all(isinstance(src, str) and len(src) <= _MAX_TEXT for src in sources)
+        ):
+            return None, f"recommendation sources must be a list of at most {_MAX_SOURCES} texts"
+        clean.append({"title": title, "content": content, "sources": sources})
+    return clean, None
 
 
 @checklist_bp.route("/health", methods=["GET"])
@@ -72,8 +144,13 @@ def create_run():
 
         project_id = data.get("project_id")
 
+        if not isinstance(user_id, str) or len(user_id) > _MAX_TEXT:
+            return jsonify({"error": "user_id must be text"}), 400
+        if project_id is not None and (not isinstance(project_id, str) or len(project_id) > _MAX_TEXT):
+            return jsonify({"error": "project_id must be text"}), 400
+
         # Create run
-        run = storage.create_run(user_id, project_id)
+        run = storage.create_run(user_id, project_id, owner=current_owner())
 
         return (
             jsonify(
@@ -89,8 +166,8 @@ def create_run():
             201,
         )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "checklist.create")
 
 
 @checklist_bp.route("/runs/<run_id>", methods=["GET"])
@@ -103,7 +180,7 @@ def get_run(run_id):
     Returns:
         JSON with run data
     """
-    run = storage.get_run(run_id)
+    run = _owned_run(run_id)
 
     if not run:
         return jsonify({"error": "Run not found"}), 404
@@ -126,21 +203,33 @@ def update_run(run_id):
         JSON with updated run data
     """
     try:
-        data = request.get_json()
+        if not storage.owned_by(run_id, current_owner()):
+            return jsonify({"error": "Run not found"}), 404
 
-        if not data:
+        data = request.get_json(silent=True)
+
+        if not data or not isinstance(data, dict):
             return jsonify({"error": "No data provided"}), 400
 
         marks_list = data.get("marks", [])
+        if not isinstance(marks_list, list) or len(marks_list) > _MAX_MARKS:
+            return jsonify({"error": f"marks must be a list of at most {_MAX_MARKS} items"}), 400
 
         # Convert list to dict
         marks_dict = {}
         for mark in marks_list:
+            if not isinstance(mark, dict):
+                return jsonify({"error": "each mark must be an object"}), 400
             item_id = mark.get("itemId")
             status = mark.get("status")
 
             if not item_id or not status:
                 continue
+
+            # Only items of the template: anything else was stored as well
+            # and pushed the coverage past 100%.
+            if item_id not in ITEM_IDS:
+                return jsonify({"error": f"Unknown item: {str(item_id)[:80]}"}), 400
 
             # Validate status
             if status not in ["DONE", "NOT_DONE"]:
@@ -149,7 +238,9 @@ def update_run(run_id):
             marks_dict[item_id] = status
 
         # Get metadata if provided
-        metadata_data = data.get("metadata")
+        metadata_data, problem = _validated_metadata(data.get("metadata"))
+        if problem:
+            return jsonify({"error": problem}), 400
 
         # Update run
         run = storage.update_run(run_id, marks_dict, metadata_data)
@@ -159,8 +250,8 @@ def update_run(run_id):
 
         return jsonify(run_to_dict(run))
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "checklist.update")
 
 
 _rag_system = None
@@ -199,13 +290,16 @@ def generate_recommendations(run_id):
         JSON with recommendations
     """
     try:
-        run = storage.get_run(run_id)
+        run = _owned_run(run_id)
 
         if not run:
             return jsonify({"error": "Run not found"}), 404
 
-        data = request.get_json()
-        missing_item_ids = data.get("missingItemIds", [])
+        data = request.get_json(silent=True)
+        missing_item_ids = data.get("missingItemIds", []) if isinstance(data, dict) else []
+        if not isinstance(missing_item_ids, list) or len(missing_item_ids) > _MAX_MARKS:
+            return jsonify({"error": "missingItemIds must be a list of item ids"}), 400
+        missing_item_ids = {item_id for item_id in missing_item_ids if isinstance(item_id, str)}
 
         # Find missing items
         missing_items = []
@@ -255,7 +349,9 @@ def generate_recommendations(run_id):
                     recommendations.append(
                         {
                             "title": f"Recomendação: {result.get('metadata', {}).get('filename', 'Unknown')}",
-                            "content": result.get("content", "")[:500] + "...",
+                            # SimpleRAG.search returns the passage as "text";
+                            # reading "content" left every card empty.
+                            "content": result.get("text", "")[:500] + "...",
                             "sources": [result.get("metadata", {}).get("filename", "Unknown")],
                         }
                     )
@@ -280,8 +376,8 @@ def generate_recommendations(run_id):
 
         return jsonify({"recommendations": []})
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "checklist.recommendations")
 
 
 @checklist_bp.route("/runs/<run_id>/report", methods=["POST"])
@@ -300,14 +396,18 @@ def download_report(run_id):
         File download
     """
     try:
-        run = storage.get_run(run_id)
+        run = _owned_run(run_id)
 
         if not run:
             return jsonify({"error": "Run not found"}), 404
 
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            data = {}
         format_type = data.get("format", "pdf")
-        recommendations = data.get("recommendations", [])
+        recommendations, problem = _validated_recommendations(data.get("recommendations", []))
+        if problem:
+            return jsonify({"error": problem}), 400
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -315,16 +415,12 @@ def download_report(run_id):
             # Generate Markdown
             md_content = generate_markdown_report(run, TEMPLATE, recommendations)
 
-            # Save to file
+            # Built in memory: each request used to leave a file in
+            # reports/ that nothing ever removed.
             filename = f"checklist_report_{run_id[:8]}_{timestamp}.md"
-            filepath = STORAGE_PATH / "reports" / filename
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(md_content)
 
             return send_file(
-                filepath,
+                io.BytesIO(md_content.encode("utf-8")),
                 as_attachment=True,
                 download_name=filename,
                 mimetype="text/markdown",
@@ -346,6 +442,5 @@ def download_report(run_id):
         else:
             return jsonify({"error": "Invalid format. Use 'pdf' or 'md'"}), 400
 
-    except Exception as e:
-        print(f"Error generating report: {e}")
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "checklist.report")

@@ -10,6 +10,7 @@ from flask import Blueprint, Response, jsonify, request
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
+from errors import internal_error, log_exception
 from limiter import limit_for, limiter
 
 from .config_simple import RAGConfig
@@ -18,6 +19,26 @@ from .simple_rag import SimpleRAG
 
 # Create blueprint
 rag_bp = Blueprint("rag", __name__, url_prefix="/api/rag")
+
+# Longest question accepted by the chat. The whole message goes into the
+# prompt, so without a ceiling a single request could carry megabytes to the
+# LLM and hold a worker thread for as long as the model takes to read it.
+MAX_MESSAGE_CHARS = int(os.getenv("CHAT_MAX_MESSAGE_CHARS", "4000"))
+
+
+def _message_from_request():
+    """The chat message in the JSON body, or an error response."""
+    data = request.get_json(silent=True)
+    message = data.get("message", "") if isinstance(data, dict) else ""
+    if not isinstance(message, str) or not message.strip():
+        return None, (jsonify({"error": "Message is required"}), 400)
+    if len(message) > MAX_MESSAGE_CHARS:
+        return None, (
+            jsonify({"error": f"Message is too long (maximum {MAX_MESSAGE_CHARS} characters)"}),
+            413,
+        )
+    return message, None
+
 
 # Initialize RAG system
 config = RAGConfig.from_env()
@@ -101,7 +122,7 @@ def ingest_documents():
             }
         )
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.ingest")
 
 
 @rag_bp.route("/reload", methods=["POST"])
@@ -125,7 +146,7 @@ def reload_rag():
             }
         )
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.reload")
 
 
 @rag_bp.route("/search", methods=["POST"])
@@ -149,27 +170,24 @@ def search():
         return jsonify({"results": limited_results, "total": len(results)})
 
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.search")
 
 
 @rag_bp.route("/chat", methods=["POST"])
 @limiter.limit(limit_for("LLM"))
 def chat():
     """Handle chat requests."""
+    message, error = _message_from_request()
+    if error:
+        return error
     try:
-        data = request.get_json()
-        message = data.get("message", "")
-
-        if not message:
-            return jsonify({"error": "Message is required"}), 400
-
         # Get response from chat engine
         result = chat_engine.chat(message)
 
         return jsonify({"response": result["response"], "citations": result["citations"]})
 
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.chat")
 
 
 # Intervalo entre batimentos enviados enquanto o modelo pensa.
@@ -183,12 +201,10 @@ _HEARTBEAT_S = 15
 @limiter.limit(limit_for("LLM"))
 def chat_stream():
     """Handle streaming chat requests."""
+    message, error = _message_from_request()
+    if error:
+        return error
     try:
-        data = request.get_json()
-        message = data.get("message", "")
-
-        if not message:
-            return jsonify({"error": "Message is required"}), 400
 
         def generate():
             # POR QUE ISTO NÃO É UM `yield` DIRETO DEPOIS DO chat_engine.chat()
@@ -233,7 +249,9 @@ def chat_stream():
                     yield ": ping\n\n"
 
             if estado == "erro":
-                yield f"data: {json.dumps({'type': 'error', 'content': str(carga)})}\n\n"
+                reference = log_exception(carga, "rag.chat-stream")
+                content = f"Erro interno ao gerar a resposta (ref. {reference})."
+                yield f"data: {json.dumps({'type': 'error', 'content': content})}\n\n"
                 return
 
             try:
@@ -249,8 +267,12 @@ def chat_stream():
                 yield "data: [DONE]\n\n"
 
             except Exception as e:  # pylint: disable=broad-exception-caught
-                yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+                reference = log_exception(e, "rag.chat-stream")
+                content = f"Erro interno ao gerar a resposta (ref. {reference})."
+                yield f"data: {json.dumps({'type': 'error', 'content': content})}\n\n"
 
+        # No Access-Control-Allow-Origin here: flask-cors adds the allowlisted
+        # origin (src/api.py), and a hard-coded "*" made it skip that check.
         return Response(
             generate(),
             mimetype="text/event-stream",
@@ -260,65 +282,30 @@ def chat_stream():
                 # Sem isto o nginx/proxy bufferiza a resposta inteira e os
                 # batimentos não chegam a sair — anulando a correção acima.
                 "X-Accel-Buffering": "no",
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Cache-Control",
             },
         )
 
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.chat-stream")
 
 
-@rag_bp.route("/chat", methods=["GET"])
-@limiter.limit(limit_for("LLM"))
-def chat_stream_get():
-    """Handle streaming chat requests via GET for EventSource."""
-    try:
-        message = request.args.get("message", "")
-
-        if not message:
-            return (
-                "data: " + json.dumps({"type": "error", "content": "Message is required"}) + "\n\n",
-                400,
-            )
-
-        def generate():
-            try:
-                # Get response from chat engine
-                result = chat_engine.chat(message)
-                response_text = result["response"]
-
-                # Stream response word by word
-                words = response_text.split()
-                for word in words:
-                    yield f"data: {json.dumps({'type': 'token', 'content': word + ' '})}\n\n"
-
-                # Send citations at the end
-                yield f"data: {json.dumps({'type': 'citations', 'content': {'citations': result['citations']}})}\n\n"
-                yield "data: [DONE]\n\n"
-
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
-
-        return Response(
-            generate(),
-            mimetype="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Cache-Control",
-            },
-        )
-
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        return "data: " + json.dumps({"type": "error", "content": str(e)}) + "\n\n", 500
+# There is deliberately no GET /chat. It took the question in the query string,
+# which every proxy, the Cloudflare edge and gunicorn's access log record, so
+# whatever a person asked ended up in logs. Nothing used it: the frontend
+# sends POST /chat-stream.
 
 
 @rag_bp.route("/upload", methods=["POST"])
 @limiter.limit(limit_for("UPLOAD"))
 def upload_document():
-    """Handle document upload."""
+    """Add a document to the shared knowledge base.
+
+    Gated by ADMIN_OPERATIONS in src/auth/api_token.py: what is uploaded here
+    is shown to, and put in the prompt of, everyone who uses the chat. The
+    rate limit is the ordinary upload one: the ADMIN limit (5 per hour) is
+    sized for destructive operations, and stopped the operator after the
+    fifth document of a batch.
+    """
     try:
         if "file" not in request.files:
             return jsonify({"error": "No file provided"}), 400
@@ -376,7 +363,7 @@ def upload_document():
             raise e
 
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.upload")
 
 
 @rag_bp.route("/sources", methods=["GET"])
@@ -386,7 +373,7 @@ def get_sources():
         sources = rag_system.get_sources()
         return jsonify({"sources": sources})
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.sources")
 
 
 @rag_bp.route("/sources/<doc_id>", methods=["DELETE"])
@@ -399,7 +386,7 @@ def delete_source(doc_id):
             return jsonify({"message": "Document deleted successfully"})
         return jsonify({"error": "Document not found"}), 404
     except Exception as e:  # pylint: disable=broad-exception-caught
-        return jsonify({"error": str(e)}), 500
+        return internal_error(e, "rag.delete")
 
 
 def _extract_text_from_file(file_path: Path) -> str:

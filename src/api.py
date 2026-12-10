@@ -13,6 +13,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chatbot.main import process_chatbot_request
+from errors import GENERIC_MESSAGE, log_exception
 from limiter import limiter
 
 app = Flask(__name__)
@@ -310,10 +311,20 @@ def ask_question():
         # Re-raise so Flask returns the status the exception carries.
         raise
     except Exception as ex:  # pylint: disable=broad-exception-caught
-        # Catching all exceptions to provide a stable API response
-        print(f"Error in ask_question: {ex}")
+        # Catching all exceptions to provide a stable API response. The
+        # exception text stays in the server log; the client gets a reference.
+        reference = log_exception(ex, "ask")
+        message = f"{GENERIC_MESSAGE} (ref. {reference})"
         return (
-            jsonify({"error": str(ex), "dsl": {}, "pyspark_code": "", "errors": [str(ex)]}),
+            jsonify(
+                {
+                    "error": message,
+                    "reference": reference,
+                    "dsl": {},
+                    "pyspark_code": "",
+                    "errors": [message],
+                }
+            ),
             500,
         )
 

@@ -53,23 +53,16 @@ class TestSyntheticDownloadFixes:
         """Create test client."""
         return app.test_client()
 
-    def test_health_endpoint_shows_provider_and_model(self, client):
-        """Test that health endpoint exposes provider and model configuration."""
+    def test_health_endpoint_hides_provider_and_model(self, client):
+        """The public health probe says the service is up and nothing more."""
         response = client.get("/api/synth/health")
 
         assert response.status_code == 200
         data = response.get_json()
 
-        assert "status" in data
         assert data["status"] == "ok"
-
-        # Verify provider and model are exposed
-        assert "provider" in data, "Health endpoint must expose 'provider'"
-        assert "model" in data, "Health endpoint must expose 'model'"
-
-        print(
-            f"✓ Health endpoint shows provider: {data['provider']}, model: {data['model']}"
-        )
+        for detail in ("provider", "model", "max_rows"):
+            assert detail not in data, f"Health endpoint must not expose '{detail}'"
 
     def test_https_url_generation_with_proxy_headers(self, client):
         """Test that HTTPS URLs are generated when X-Forwarded-Proto is https."""
@@ -234,8 +227,8 @@ class TestSyntheticDownloadFixes:
         else:
             download_path = download_url
 
-        # Download file
-        response = client.get(download_path)
+        # Download file, cross-origin, from a site that is not allowlisted
+        response = client.get(download_path, headers={"Origin": "https://evil.example"})
 
         assert response.status_code == 200
 
@@ -247,7 +240,10 @@ class TestSyntheticDownloadFixes:
         ), "Missing X-Content-Type-Options header"
         assert headers["X-Content-Type-Options"] == "nosniff"
 
-        assert "Access-Control-Allow-Origin" in headers, "Missing CORS header"
+        # The route no longer answers every site with "*": the allowlisted
+        # origin is added by flask-cors in src/api.py, which this test app
+        # does not load.
+        assert "Access-Control-Allow-Origin" not in headers
 
         assert "Content-Disposition" in headers, "Missing Content-Disposition header"
 
@@ -375,7 +371,7 @@ def run_integration_tests():
     tests = [
         (
             "Health endpoint shows provider and model",
-            lambda: test_suite.test_health_endpoint_shows_provider_and_model(client),
+            lambda: test_suite.test_health_endpoint_hides_provider_and_model(client),
         ),
         (
             "HTTPS URL generation with proxy headers",

@@ -5,7 +5,9 @@ services:
       dockerfile: Dockerfile
     container_name: dataforgetest-backend
     ports:
-      - "5000:5000"
+      # Loopback only: published on every interface, the dev API (no auth by
+      # default) and Ollama were reachable from anyone on the same network.
+      - "127.0.0.1:5000:5000"
     environment:
       # Flask Settings
       - FLASK_ENV=production
@@ -78,7 +80,7 @@ services:
     image: ollama/ollama:latest
     container_name: dataforgetest-ollama
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     restart: unless-stopped

@@ -14,7 +14,10 @@ from flask import Blueprint, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
+from errors import internal_error, log_exception
+from file_limits import DatasetTooLarge, check_before_reading
 from limiter import limit_for, limiter
+from ownership import claim, new_session_id, owned_session_dir
 
 from .config import GoldConfig
 from .processor import (
@@ -177,12 +180,12 @@ def upload_dataset():
             )
 
         # Generate session ID
-        session_id = str(uuid.uuid4())
+        session_id = new_session_id()
         dataset_id = str(uuid.uuid4())
 
-        # Create session directory
+        # Create session directory, recording who it belongs to
         session_dir = config.storage_path / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
+        claim(session_dir)
 
         # Secure filename
         safe_filename = secure_filename(file.filename)
@@ -193,6 +196,11 @@ def upload_dataset():
         # Save file with original extension
         file_path = session_dir / f"raw{file_ext}"
         file.save(file_path)
+        try:
+            check_before_reading(file_path)
+        except DatasetTooLarge as exc:
+            file_path.unlink(missing_ok=True)
+            return jsonify({"error": str(exc)}), 413
 
         # Read dataset sample
         if file_ext == ".csv":
@@ -247,8 +255,13 @@ def upload_dataset():
             }
         )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "gold.upload")
+
+
+# Rows per chunk when cleaning. Read from the client, so bounded: 0 or a
+# negative value crashed the cleaner, and 1 built a DataFrame per row.
+_CHUNKSIZE_MIN, _CHUNKSIZE_MAX = 1_000, 500_000
 
 
 @gold_bp.route("/clean", methods=["POST"])
@@ -275,7 +288,9 @@ def clean_dataset():
         JSON with status and download links
     """
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "JSON body required"}), 400
 
         # Validate required fields
         session_id = data.get("sessionId")
@@ -283,13 +298,29 @@ def clean_dataset():
             return jsonify({"error": "sessionId is required"}), 400
 
         # Get session directory
-        session_dir = config.storage_path / session_id
-        if not session_dir.exists():
+        session_dir = owned_session_dir(config.storage_path, session_id)
+        if session_dir is None:
             return jsonify({"error": "Session not found"}), 404
 
         # Get options
         options = data.get("options", {})
+        if not isinstance(options, dict):
+            return jsonify({"error": "options must be an object"}), 400
         chunksize = options.get("chunksize", 200000)
+        if (
+            isinstance(chunksize, bool)
+            or not isinstance(chunksize, int)
+            or not _CHUNKSIZE_MIN <= chunksize <= _CHUNKSIZE_MAX
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": f"chunksize must be an integer between "
+                        f"{_CHUNKSIZE_MIN} and {_CHUNKSIZE_MAX}"
+                    }
+                ),
+                400,
+            )
 
         # Load metadata
         metadata_path = session_dir / "metadata.json"
@@ -399,13 +430,20 @@ def clean_dataset():
                 200,
             )
 
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            reference = log_exception(e, "gold.clean")
             processing_status[session_id]["state"] = "failed"
-            processing_status[session_id]["error"] = str(e)
-            raise
+            processing_status[session_id]["error"] = (
+                f"Erro interno ao limpar o dataset (ref. {reference})."
+            )
+            _save_status(session_id)
+            return (
+                jsonify({"error": "Erro interno ao limpar o dataset.", "reference": reference}),
+                500,
+            )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "gold.clean")
 
 
 @gold_bp.route("/status", methods=["GET"])
@@ -421,6 +459,8 @@ def get_status():
     session_id = request.args.get("sessionId")
     if not session_id:
         return jsonify({"error": "sessionId is required"}), 400
+    if owned_session_dir(config.storage_path, session_id) is None:
+        return jsonify({"error": "Session not found"}), 404
 
     status = _load_status(session_id)
     if status is None:
@@ -443,7 +483,9 @@ def get_report():
     if not session_id:
         return jsonify({"error": "sessionId is required"}), 400
 
-    session_dir = config.storage_path / session_id
+    session_dir = owned_session_dir(config.storage_path, session_id)
+    if session_dir is None:
+        return jsonify({"error": "Report not found"}), 404
     report_path = session_dir / "report.json"
 
     if not report_path.exists():
@@ -473,7 +515,9 @@ def download_file(session_id, filename):
     if ".." in filename or "/" in filename or "\\" in filename:
         return jsonify({"error": "Invalid filename"}), 400
 
-    session_dir = config.storage_path / session_id
+    session_dir = owned_session_dir(config.storage_path, session_id)
+    if session_dir is None:
+        return jsonify({"error": "File not found"}), 404
     file_path = session_dir / filename
 
     if not file_path.exists():

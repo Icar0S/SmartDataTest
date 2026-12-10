@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from spreadsheet_safety import neutralize_formulas
+
 from ..processor import (
     clean_dataframe_chunk,
     get_null_counts,
@@ -324,7 +326,7 @@ def process_csv_chunked(
 
     # Save cleaned CSV
     output_csv = session_dir / "gold_clean.csv"
-    result_df.to_csv(output_csv, index=False)
+    neutralize_formulas(result_df).to_csv(output_csv, index=False)
 
     # Generate preview
     preview = result_df.head(50).to_dict(orient="records")
@@ -439,11 +441,11 @@ def process_excel(file_path, session_id, options, chunksize, config, processing_
 
     # Save as CSV
     output_csv = session_dir / "gold_clean.csv"
-    result_df.to_csv(output_csv, index=False)
+    neutralize_formulas(result_df).to_csv(output_csv, index=False)
 
     # Also save as Excel
     output_xlsx = session_dir / "gold_clean.xlsx"
-    result_df.to_excel(output_xlsx, index=False, engine="openpyxl")
+    neutralize_formulas(result_df).to_excel(output_xlsx, index=False, engine="openpyxl")
 
     # Generate preview
     preview = result_df.head(50).to_dict(orient="records")
@@ -557,7 +559,7 @@ def process_parquet_chunked(file_path, session_id, options, chunksize, config, p
 
     # Save as CSV
     output_csv = session_dir / "gold_clean.csv"
-    result_df.to_csv(output_csv, index=False)
+    neutralize_formulas(result_df).to_csv(output_csv, index=False)
 
     # Also save as Parquet
     output_parquet = session_dir / "gold_clean.parquet"

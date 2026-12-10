@@ -16,8 +16,8 @@ venv/
 
 # Ignore data files
 data/
-# EXCEPT: frontend source data (user definitions)
-!frontend/src/data/
+# (frontend/src/data/ used to be excepted here; it held users.js with
+# plain-text passwords. Nothing in the frontend needs it any more.)
 
 # Ignore output files
 output/
@@ -28,7 +28,10 @@ storage/
 !storage/vectorstore/
 !storage/vectorstore/documents.json
 .env
-.env.local
+.env.*
+# Templates and public build settings, which hold no secret
+!.env.example
+!frontend/.env.production
 
 # Ignore uploads directory
 uploads/

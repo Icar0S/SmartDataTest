@@ -6,7 +6,7 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from code_generator.pyspark_generator import generate_pyspark_code
+from code_generator.pyspark_generator import UnsafeDSLValue, generate_pyspark_code
 from dsl_parser.generator import generate_dsl
 
 from .answers import AnswerManager
@@ -44,8 +44,14 @@ def process_chatbot_request(answers):
     )
 
     dsl = generate_dsl(answers)
-    pyspark_code = generate_pyspark_code(dsl)
     errors = dsl.get("errors", [])
+    try:
+        pyspark_code = generate_pyspark_code(dsl)
+    except UnsafeDSLValue as exc:
+        # Reported like any other problem with the answers: no script is
+        # produced from a name that would break out of its literal.
+        pyspark_code = ""
+        errors = [*errors, str(exc)]
     warnings = dsl.get("warnings", [])
     return dsl, pyspark_code, errors, warnings
 

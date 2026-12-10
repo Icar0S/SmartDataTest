@@ -141,7 +141,7 @@ const DatasetMetrics = () => {
 
       // Handle specific error codes
       if (errorMessage.includes('insufficient memory') || errorMessage.includes('507')) {
-        errorMessage = 'Memória insuficiente para processar este dataset. Tente um arquivo menor ou considere fazer upgrade do plano.';
+        errorMessage = 'Memória insuficiente para processar este dataset. Tente um arquivo menor.';
       } else if (errorMessage.includes('413') || errorMessage.includes('rows exceeds maximum') || errorMessage.includes('too large')) {
         errorMessage = 'Dataset muito grande para o plano atual. Limite: 50.000 linhas ou 10MB.';
       }
