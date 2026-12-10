@@ -1,6 +1,7 @@
 """Flask routes for Data Accuracy feature."""
 
 import json
+import math
 import uuid
 from pathlib import Path
 
@@ -9,10 +10,18 @@ from flask import Blueprint, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
+from errors import internal_error
 from limiter import limit_for, limiter
+from ownership import claim, new_session_id, owned_session_dir, purge_expired
+from spreadsheet_safety import neutralize_formulas
 
 from .config import AccuracyConfig
-from .processor import compare_and_correct, normalize_column_name, read_dataset
+from .processor import (
+    DatasetTooLarge,
+    compare_and_correct,
+    normalize_column_name,
+    read_dataset,
+)
 
 # Create blueprint
 accuracy_bp = Blueprint("accuracy", __name__, url_prefix="/api/accuracy")
@@ -85,29 +94,34 @@ def upload_dataset():
                 400,
             )
 
-        # Generate session ID if not provided
+        # The second upload of a comparison joins the session the first one
+        # opened. Only a session that exists and belongs to this account can be
+        # joined: the id is never turned into a new directory as received.
+        uploads = config.storage_path / "uploads"
         session_id = request.args.get("sessionId")
-        if not session_id:
-            session_id = str(uuid.uuid4())
-
-        # Save file
-        session_dir = config.storage_path / "uploads" / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
+        if session_id:
+            session_dir = owned_session_dir(uploads, session_id)
+            if session_dir is None:
+                return jsonify({"error": "Session not found"}), 404
+        else:
+            session_id = new_session_id()
+            session_dir = uploads / session_id
+            claim(session_dir)
+            purge_expired(config.storage_path / "results")
 
         file_path = session_dir / f"{role}{file_ext}"
+        # A file left by an earlier attempt with another extension would be
+        # picked up by compare-correct instead of this one.
+        for stale in session_dir.glob(f"{role}.*"):
+            stale.unlink()
         file.save(file_path)
 
         # Read dataset
-        df = read_dataset(file_path)
-
-        # Check row limit
-        if len(df) > config.max_rows:
-            return (
-                jsonify(
-                    {"error": f"Dataset has {len(df)} rows, exceeds maximum of {config.max_rows}"}
-                ),
-                400,
-            )
+        try:
+            df = read_dataset(file_path, max_rows=config.max_rows)
+        except DatasetTooLarge as exc:
+            file_path.unlink(missing_ok=True)
+            return jsonify({"error": str(exc)}), 400
 
         # Normalize column names
         original_columns = df.columns.tolist()
@@ -137,8 +151,44 @@ def upload_dataset():
             }
         )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "accuracy.upload")
+
+
+def _validated_options(options):
+    """The comparison options, or an error message.
+
+    tolerance and decimalPlaces reach numpy and round() as given. A negative or
+    NaN tolerance made every value count as a mismatch, the most expensive path
+    through the comparison.
+    """
+    if not isinstance(options, dict):
+        return None, "options must be an object"
+    tolerance = options.get("tolerance", 0.0)
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+        return None, "tolerance must be a number"
+    if not math.isfinite(tolerance) or tolerance < 0:
+        return None, "tolerance must be a finite number >= 0"
+    decimal_places = options.get("decimalPlaces", 2)
+    if isinstance(decimal_places, bool) or not isinstance(decimal_places, int):
+        return None, "decimalPlaces must be an integer"
+    if not 0 <= decimal_places <= 10:
+        return None, "decimalPlaces must be between 0 and 10"
+    return options, None
+
+
+_MAX_COLUMNS = 500
+
+
+def _column_list(value, name):
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > _MAX_COLUMNS
+        or not all(isinstance(col, str) and 0 < len(col) <= 200 for col in value)
+    ):
+        return f"{name} must be a non-empty list of column names"
+    return None
 
 
 @accuracy_bp.route("/compare-correct", methods=["POST"])
@@ -169,7 +219,9 @@ def compare_correct():
         JSON with summary, diffSample, and download links
     """
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "JSON body required"}), 400
 
         # Validate required fields
         required_fields = ["sessionId", "keyColumns", "valueColumns"]
@@ -180,11 +232,17 @@ def compare_correct():
         session_id = data["sessionId"]
         key_columns = data["keyColumns"]
         value_columns = data["valueColumns"]
-        options = data.get("options", {})
+        for value, name in ((key_columns, "keyColumns"), (value_columns, "valueColumns")):
+            problem = _column_list(value, name)
+            if problem:
+                return jsonify({"error": problem}), 400
+        options, problem = _validated_options(data.get("options", {}))
+        if problem:
+            return jsonify({"error": problem}), 400
 
         # Find uploaded files
-        session_dir = config.storage_path / "uploads" / session_id
-        if not session_dir.exists():
+        session_dir = owned_session_dir(config.storage_path / "uploads", session_id)
+        if session_dir is None:
             return jsonify({"error": "Session not found"}), 404
 
         # Find gold and target files
@@ -204,8 +262,8 @@ def compare_correct():
             )
 
         # Read datasets
-        gold_df = read_dataset(gold_file)
-        target_df = read_dataset(target_file)
+        gold_df = read_dataset(gold_file, max_rows=config.max_rows)
+        target_df = read_dataset(target_file, max_rows=config.max_rows)
 
         # Compare and correct
         corrected_df, summary, differences = compare_and_correct(
@@ -218,7 +276,7 @@ def compare_correct():
 
         # Save corrected dataset
         corrected_path = results_dir / "target_corrected.csv"
-        corrected_df.to_csv(corrected_path, index=False)
+        neutralize_formulas(corrected_df).to_csv(corrected_path, index=False)
 
         # Save diff CSV
         if differences:
@@ -229,7 +287,7 @@ def compare_correct():
                 diff_df = pd.concat([keys_df, diff_df.drop("keys", axis=1)], axis=1)
 
             diff_path = results_dir / "diff.csv"
-            diff_df.to_csv(diff_path, index=False)
+            neutralize_formulas(diff_df).to_csv(diff_path, index=False)
         else:
             # Create empty diff file
             diff_path = results_dir / "diff.csv"
@@ -264,12 +322,11 @@ def compare_correct():
         )
 
     except ValueError as e:
+        # Raised by the comparison for problems with the request itself, such
+        # as a key column that is not in the file; the text names the column.
         return jsonify({"error": str(e)}), 422
-    except Exception as e:
-        import traceback
-
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "accuracy.compare")
 
 
 @accuracy_bp.route("/download/<session_id>/<filename>", methods=["GET"])
@@ -292,6 +349,8 @@ def download_file(session_id, filename):
         if filename not in allowed_files:
             return jsonify({"error": "File not allowed"}), 403
 
+        if owned_session_dir(config.storage_path / "uploads", session_id) is None:
+            return jsonify({"error": "File not found"}), 404
         file_path = config.storage_path / "results" / session_id / filename
 
         if not file_path.exists():
@@ -307,5 +366,5 @@ def download_file(session_id, filename):
 
         return send_file(file_path, as_attachment=True, download_name=filename, mimetype=mimetype)
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "accuracy.download")

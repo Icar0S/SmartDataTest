@@ -3,7 +3,6 @@
 import gc
 import json
 import os
-import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -14,7 +13,10 @@ from werkzeug.exceptions import HTTPException
 from flask_limiter.util import get_remote_address
 from werkzeug.utils import secure_filename
 
+from errors import internal_error
+from file_limits import DatasetTooLarge, check_before_reading
 from limiter import limit_for, limiter
+from ownership import claim, new_session_id, owned_session_dir
 
 from .config import MetricsConfig
 from .processor import generate_quality_report, read_dataset
@@ -171,10 +173,10 @@ def upload_dataset():
                 413,
             )
 
-        # Generate session ID and save file
-        session_id = str(uuid.uuid4())
+        # Generate session ID and save file, recording who it belongs to
+        session_id = new_session_id()
         session_dir = config.storage_path / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
+        claim(session_dir)
 
         # Secure filename
         filename = secure_filename(file.filename)
@@ -182,6 +184,18 @@ def upload_dataset():
 
         # Save file
         file.save(file_path)
+
+        too_large = {
+            "error": f"Dataset too large: exceeds the {config.max_rows} row limit.",
+            "suggestion": "Please reduce the dataset size.",
+        }
+        # Parquet and XLSX are checked from their metadata first: pandas
+        # loads them whole, so nrows below would come too late.
+        try:
+            check_before_reading(file_path, config.max_rows)
+        except DatasetTooLarge:
+            file_path.unlink(missing_ok=True)
+            return jsonify(too_large), 413
 
         # Read only up to max_rows+1 rows to avoid loading a huge file into
         # memory before the size check (prevents worker OOM / SIGKILL).
@@ -191,15 +205,8 @@ def upload_dataset():
         if len(df) > config.max_rows:
             del df
             gc.collect()
-            return (
-                jsonify(
-                    {
-                        "error": f"Dataset too large: exceeds {config.max_rows} row limit for current plan.",
-                        "suggestion": "Please reduce dataset size or upgrade to a higher plan.",
-                    }
-                ),
-                413,
-            )
+            file_path.unlink(missing_ok=True)
+            return jsonify(too_large), 413
 
         # Get sample data
         sample = df.head(config.sample_size).to_dict(orient="records")
@@ -235,8 +242,8 @@ def upload_dataset():
             }
         )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "metrics.upload")
 
 
 @metrics_bp.route("/analyze", methods=["POST"])
@@ -251,12 +258,14 @@ def analyze_dataset():
         JSON with quality metrics and report
     """
     try:
-        data = request.get_json()
-        session_id = data.get("sessionId")
+        data = request.get_json(silent=True)
+        session_id = data.get("sessionId") if isinstance(data, dict) else None
 
         if not session_id:
             return jsonify({"error": "sessionId is required"}), 400
 
+        if owned_session_dir(config.storage_path, session_id) is None:
+            return jsonify({"error": "Invalid session ID"}), 404
         session = _load_session(session_id)
         if session is None:
             return jsonify({"error": "Invalid session ID"}), 404
@@ -273,8 +282,8 @@ def analyze_dataset():
             return (
                 jsonify(
                     {
-                        "error": f"Dataset too large: {row_count} rows exceeds maximum of {config.max_rows} rows for current plan.",
-                        "suggestion": "Please reduce dataset size or upgrade to a higher plan.",
+                        "error": f"Dataset too large: {row_count} rows exceeds maximum of {config.max_rows} rows.",
+                        "suggestion": "Please reduce the dataset size.",
                     }
                 ),
                 413,
@@ -305,13 +314,13 @@ def analyze_dataset():
             jsonify(
                 {
                     "error": "Analysis failed due to insufficient memory.",
-                    "suggestion": "Please use a smaller dataset or upgrade to Professional plan for more memory.",
+                    "suggestion": "Please use a smaller dataset.",
                 }
             ),
             507,
         )
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "metrics.analyze")
 
 
 @metrics_bp.route("/report", methods=["GET"])
@@ -330,6 +339,8 @@ def get_report():
         if not session_id:
             return jsonify({"error": "sessionId is required"}), 400
 
+        if owned_session_dir(config.storage_path, session_id) is None:
+            return jsonify({"error": "Invalid session ID"}), 404
         session = _load_session(session_id)
         if session is None:
             return jsonify({"error": "Invalid session ID"}), 404
@@ -339,5 +350,5 @@ def get_report():
 
         return jsonify(session["report"])
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "metrics.report")

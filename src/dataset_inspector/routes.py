@@ -1,3 +1,4 @@
+import codecs
 import logging
 import os
 import tempfile
@@ -6,6 +7,7 @@ from flask import Blueprint, jsonify, request
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
+from file_limits import DatasetTooLarge, check_before_reading
 from limiter import limit_for, limiter
 
 from code_generator.pyspark_generator import generate_pyspark_code
@@ -22,6 +24,34 @@ dataset_inspector_bp = Blueprint("dataset_inspector", __name__, url_prefix="/api
 # Allowed extensions
 ALLOWED_EXTENSIONS = {"csv", "parquet", "json", "jsonl"}
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+
+# CSV options sent by the client. pandas reads a delimiter longer than one
+# character as a regular expression, run over every line of the file, so only
+# single characters are accepted; encodings are limited to text codecs people
+# actually export CSV in.
+ALLOWED_DELIMITERS = {",", ";", "\t", "|", ":"}
+ALLOWED_ENCODINGS = {
+    "utf-8",
+    "utf-8-sig",
+    "utf-16",
+    "utf-16-le",
+    "utf-16-be",
+    "ascii",
+    "iso8859-1",
+    "iso8859-15",
+    "cp1252",
+    "mac-roman",
+}
+# Rows used for the column statistics. Larger values only made the request
+# slower: above the row count no sampling happens at all.
+MAX_SAMPLE_SIZE = 100_000
+
+
+def _allowed_encoding(name: str) -> bool:
+    try:
+        return codecs.lookup(name).name in ALLOWED_ENCODINGS
+    except LookupError:
+        return False
 
 
 def allowed_file(filename: str) -> bool:
@@ -154,12 +184,28 @@ def inspect_uploaded_dataset():
                 400,
             )
 
+        # Parquet is loaded whole: refuse one that expands past the limit
+        # before pandas allocates it.
+        try:
+            check_before_reading(temp_path)
+        except DatasetTooLarge as e:
+            os.unlink(temp_path)
+            return jsonify({"error": str(e)}), 400
+
         # Get optional parameters
         options = {}
-        if request.form.get("delimiter"):
-            options["delimiter"] = request.form.get("delimiter")
-        if request.form.get("encoding"):
-            options["encoding"] = request.form.get("encoding")
+        delimiter = request.form.get("delimiter")
+        if delimiter:
+            if delimiter not in ALLOWED_DELIMITERS:
+                os.unlink(temp_path)
+                return jsonify({"error": "Unsupported delimiter. Use , ; | : or tab."}), 400
+            options["delimiter"] = delimiter
+        encoding = request.form.get("encoding")
+        if encoding:
+            if not _allowed_encoding(encoding):
+                os.unlink(temp_path)
+                return jsonify({"error": "Unsupported encoding"}), 400
+            options["encoding"] = encoding
         if request.form.get("header"):
             header_value = request.form.get("header")
             options["header"] = header_value.lower() == "true" if header_value else False
@@ -171,7 +217,7 @@ def inspect_uploaded_dataset():
                     if sample_size <= 0:
                         logger.warning(f"Invalid sample_size: {sample_size}")
                     else:
-                        options["sample_size"] = sample_size
+                        options["sample_size"] = min(sample_size, MAX_SAMPLE_SIZE)
             except ValueError as e:
                 logger.warning(f"Invalid sample_size format: {e}")
 

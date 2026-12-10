@@ -202,7 +202,10 @@ class TestFalhas:
 
         assert len(erros) == 1
         assert erros[0]["type"] == "error"
-        assert "ollama fora do ar" in erros[0]["content"]
+        # O texto da exceção fica no log do servidor; o cliente recebe só uma
+        # referência para achá-lo lá (nomes de host e porta não saem).
+        assert "ollama fora do ar" not in erros[0]["content"]
+        assert "ref." in erros[0]["content"]
 
     def test_excecao_do_modelo_nao_interrompe_o_gerador(self, chat_stream_module):
         """O gerador tem de terminar normalmente depois do frame de erro.

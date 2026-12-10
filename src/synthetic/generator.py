@@ -355,6 +355,7 @@ Requirements:
         locale: str = "pt_BR",
         seed: Optional[int] = None,
         max_retries: int = 3,
+        deadline: Optional[float] = None,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Generate a batch of synthetic data.
 
@@ -364,6 +365,10 @@ Requirements:
             locale: Locale for generation
             seed: Random seed
             max_retries: Maximum number of retries on parse failure
+            deadline: time.time() after which no new LLM call is started; the
+                rows still missing are filled with mock data. Without it one
+                request for a million rows meant 10,000+ calls to the model,
+                which is shared by every user and by the LLM API.
 
         Returns:
             Tuple of (records, logs)
@@ -372,6 +377,10 @@ Requirements:
 
         if not self._llm_available or not self.llm_client:
             logs.append("ERROR: No LLM configured, using mock data")
+            return self._generate_mock_data(schema, num_rows), logs
+
+        if deadline is not None and time.time() >= deadline:
+            logs.append("Time limit reached, filling the remaining rows with mock data")
             return self._generate_mock_data(schema, num_rows), logs
 
         # For large requests, split into smaller LLM calls for reliability.
@@ -391,10 +400,17 @@ Requirements:
                     locale=locale,
                     seed=sub_seed,
                     max_retries=max_retries,
+                    deadline=deadline,
                 )
                 logs.extend(sub_logs)
                 all_records.extend(sub_records)
                 offset += sub_size
+                if not sub_records:
+                    # A sub-batch that adds nothing would repeat forever.
+                    logs.append("No rows returned, filling the remaining rows with mock data")
+                    all_records.extend(
+                        self._generate_mock_data(schema, num_rows - len(all_records))
+                    )
             return all_records[:num_rows], logs
 
         # Build prompt
@@ -407,6 +423,9 @@ Requirements:
 
         # Try to generate data with retries
         for attempt in range(max_retries):
+            if attempt and deadline is not None and time.time() >= deadline:
+                logs.append("Time limit reached, no further retries")
+                break
             try:
                 logs.append(f"Calling LLM (attempt {attempt + 1}/{max_retries})...")
 
@@ -442,8 +461,11 @@ Requirements:
 
                 return records[:num_rows], logs
 
-            except Exception as e:
-                logs.append(f"ERROR on attempt {attempt + 1}: {str(e)}")
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # The exception text can name internal hosts and ports, and
+                # these logs are returned to the client: keep only its type.
+                print(f"[SYNTHETIC] LLM call failed: {e}")
+                logs.append(f"ERROR on attempt {attempt + 1}: {type(e).__name__}")
                 if attempt == max_retries - 1:
                     logs.append("Max retries reached, using mock data")
                     return self._generate_mock_data(schema, num_rows), logs

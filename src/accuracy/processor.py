@@ -4,10 +4,12 @@ import codecs
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+
+from file_limits import DatasetTooLarge, check_before_reading
 
 
 def normalize_column_name(name: str) -> str:
@@ -109,7 +111,25 @@ def _decodes_as_utf8(sample: bytes) -> bool:
         return False
 
 
-def read_dataset(file_path: Path) -> pd.DataFrame:
+def read_dataset(file_path: Path, max_rows: Optional[int] = None) -> pd.DataFrame:
+    """Read a dataset, refusing it if it has more than *max_rows* rows.
+
+    With *max_rows* the file is never loaded whole: CSV and XLSX are read up to
+    one row past the limit, and Parquet is checked from its metadata first.
+
+    Raises:
+        DatasetTooLarge: the file exceeds the limits; the message is user-safe.
+    """
+    if max_rows is None:
+        return _read_any(file_path)
+    check_before_reading(file_path, max_rows)
+    df = _read_any(file_path, nrows=max_rows + 1)
+    if len(df) > max_rows:
+        raise DatasetTooLarge(f"O arquivo tem mais de {max_rows} linhas.")
+    return df
+
+
+def _read_any(file_path: Path, nrows: Optional[int] = None) -> pd.DataFrame:
     """Read dataset from file with auto-detection of encoding and separator."""
     suffix = file_path.suffix.lower()
 
@@ -133,7 +153,7 @@ def read_dataset(file_path: Path) -> pd.DataFrame:
                 # Use detected encoding if confidence is high enough
                 if confidence > 0.7 and detected_encoding:
                     try:
-                        df = pd.read_csv(file_path, encoding=detected_encoding)
+                        df = pd.read_csv(file_path, encoding=detected_encoding, nrows=nrows)
                         return df
                     except Exception:
                         pass
@@ -159,26 +179,26 @@ def read_dataset(file_path: Path) -> pd.DataFrame:
                     df_sample = pd.read_csv(file_path, encoding=encoding, sep=sep, nrows=5)
                     # If successful and has multiple columns, use this configuration
                     if len(df_sample.columns) > 1:
-                        df = pd.read_csv(file_path, encoding=encoding, sep=sep)
+                        df = pd.read_csv(file_path, encoding=encoding, sep=sep, nrows=nrows)
                         return df
                 except Exception:
                     continue
 
         # Last resort: try with different encodings
         try:
-            df = pd.read_csv(file_path, encoding="utf-8")
+            df = pd.read_csv(file_path, encoding="utf-8", nrows=nrows)
             return df
         except Exception:
             try:
-                df = pd.read_csv(file_path, encoding="latin1")
+                df = pd.read_csv(file_path, encoding="latin1", nrows=nrows)
                 return df
             except Exception:
                 # Final fallback
-                df = pd.read_csv(file_path, encoding="cp1252")
+                df = pd.read_csv(file_path, encoding="cp1252", nrows=nrows)
                 return df
 
     elif suffix == ".xlsx":
-        return pd.read_excel(file_path)
+        return pd.read_excel(file_path, nrows=nrows)
 
     elif suffix == ".parquet":
         return pd.read_parquet(file_path)
@@ -351,7 +371,11 @@ def compare_and_correct(
         mismatches_total += len(mismatches)
         matches_exact += len(comparison_rows) - len(mismatches)
 
-        # Correct values in target
+        # Correct values in target. The corrections are collected first and
+        # applied in one pass: assigning inside the loop scanned the whole
+        # column once per mismatch, so a file where every row differed cost
+        # rows x rows comparisons and held the server's only process for hours.
+        corrections = {}
         for idx, row in mismatches.iterrows():
             composite_key = row["__composite_key__"]
             gold_value = row[gold_col]
@@ -363,10 +387,7 @@ def compare_and_correct(
             else:
                 corrected_value = gold_value
 
-            # Update corrected dataframe
-            corrected_df.loc[corrected_df["__composite_key__"] == composite_key, col] = (
-                corrected_value
-            )
+            corrections[composite_key] = corrected_value
 
             # Record difference - use original key values from target dataframe
             key_values = {}
@@ -405,6 +426,11 @@ def compare_and_correct(
                     ),
                 }
             )
+
+        if corrections:
+            keys = corrected_df["__composite_key__"]
+            hit = keys.isin(corrections.keys())
+            corrected_df.loc[hit, col] = keys[hit].map(corrections)
 
     # Calculate accuracy
     total_comparisons = matches_exact + mismatches_total

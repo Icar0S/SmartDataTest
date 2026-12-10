@@ -77,9 +77,17 @@ _HEALTH_PROBE = re.compile(r"/api/[a-z_]+/health/?")
 # Access cannot cover these either: it matches on path, and
 # "GET /api/rag/sources" (used by the frontend) shares a path with
 # "DELETE /api/rag/sources/<id>" (deletes a document from the knowledge base).
+#
+# Uploading to the knowledge base belongs here too. There is one index, shared
+# by everyone: a document added by one person is quoted to every other person
+# who asks the chat a question, and goes into every prompt. Left open, any
+# approved account could read what the others sent and plant instructions in
+# everybody's answers. The curated documents come from docs_to_import, added
+# by the operator with POST /api/rag/ingest.
 ADMIN_OPERATIONS = (
     ("POST", "/api/rag/ingest"),
     ("POST", "/api/rag/reload"),
+    ("POST", "/api/rag/upload"),
     ("DELETE", "/api/rag/sources"),
 )
 

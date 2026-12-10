@@ -1,6 +1,8 @@
 """Storage for checklist runs."""
 
+import hmac
 import json
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +19,11 @@ from .models import (
 )
 
 
+# Run ids are issued here as uuid4. Anything else is refused before it is used
+# in a path.
+_RUN_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
 class ChecklistStorage:
     """Simple file-based storage for checklist runs."""
 
@@ -30,12 +37,15 @@ class ChecklistStorage:
         self.runs_path = storage_path / "runs"
         self.runs_path.mkdir(parents=True, exist_ok=True)
 
-    def create_run(self, user_id: str, project_id: Optional[str] = None) -> ChecklistRun:
+    def create_run(
+        self, user_id: str, project_id: Optional[str] = None, owner: Optional[str] = None
+    ) -> ChecklistRun:
         """Create a new checklist run.
 
         Args:
             user_id: User identifier
             project_id: Optional project identifier
+            owner: Account the run belongs to (see ``owned_by``)
 
         Returns:
             Created ChecklistRun
@@ -43,7 +53,26 @@ class ChecklistStorage:
         run_id = str(uuid.uuid4())
         run = ChecklistRun(id=run_id, user_id=user_id, project_id=project_id)
         self._save_run(run)
+        if owner is not None:
+            self._owner_file(run_id).write_text(owner, encoding="utf-8")
         return run
+
+    def _owner_file(self, run_id: str) -> Path:
+        return self.runs_path / f"{run_id}.owner"
+
+    def owned_by(self, run_id: str, owner: str) -> bool:
+        """True if *run_id* was created by *owner*.
+
+        Runs from before ownership was recorded have no owner file and belong
+        to nobody: they cannot be opened through the API.
+        """
+        if not _RUN_ID.fullmatch(run_id or ""):
+            return False
+        try:
+            recorded = self._owner_file(run_id).read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return hmac.compare_digest(recorded, owner)
 
     def get_run(self, run_id: str) -> Optional[ChecklistRun]:
         """Get a checklist run by ID.
@@ -54,6 +83,8 @@ class ChecklistStorage:
         Returns:
             ChecklistRun or None if not found
         """
+        if not _RUN_ID.fullmatch(run_id or ""):
+            return None
         run_file = self.runs_path / f"{run_id}.json"
         if not run_file.exists():
             return None

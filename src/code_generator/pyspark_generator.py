@@ -4,6 +4,112 @@
 # These imports are not directly used in the generator function
 # but are included in the generated code output
 
+import math
+import re
+
+
+class UnsafeDSLValue(ValueError):
+    """A DSL value that cannot be written into the script safely."""
+
+
+# Names and values from the DSL are written into the generated script inside
+# "..." string literals and f-strings. A double quote closes the literal, a
+# brace opens an f-string expression, and a newline starts a new statement: any
+# of them in a column name (which comes from the header of an uploaded file)
+# turned the script that the user runs in Colab into code chosen by whoever
+# wrote that header.
+_UNSAFE_TEXT = re.compile(r'["\\{}\x00-\x1f\x7f]')
+# Regular expressions keep their backslashes and braces: they are escaped
+# where they are written. Quotes and control characters still close or break
+# the literal.
+_UNSAFE_PATTERN = re.compile(r'["\x00-\x1f\x7f]')
+_OPERATORS = {"<", "<=", ">", ">=", "==", "!="}
+
+
+def _require_text(value, field, pattern=_UNSAFE_TEXT):
+    if value is None:
+        return
+    if not isinstance(value, str) or pattern.search(value):
+        raise UnsafeDSLValue(
+            f"{field} contains characters that cannot be used in the generated script "
+            '(double quote, backslash, braces or line breaks).'
+        )
+
+
+_NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
+
+
+def _require_number(value, field):
+    # Numbers are written as they are, outside any literal: text here
+    # (min="__import__('os')...") was code in the script.
+    if value is None:
+        return
+    if isinstance(value, str) and _NUMBER.fullmatch(value.strip()):
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise UnsafeDSLValue(f"{field} must be a number.")
+
+
+def check_dsl_is_safe(dsl):
+    """Refuse a DSL whose values would change the meaning of the script.
+
+    Raises UnsafeDSLValue naming the field; returns nothing otherwise.
+    """
+    if not isinstance(dsl, dict):
+        raise UnsafeDSLValue("The DSL must be an object.")
+    dataset = dsl.get("dataset", {}) or {}
+    if not isinstance(dataset, dict):
+        raise UnsafeDSLValue("dataset must be an object.")
+    for field in ("name", "format"):
+        _require_text(dataset.get(field), f"dataset.{field}")
+    options = dataset.get("detected_options", {}) or {}
+    if not isinstance(options, dict):
+        raise UnsafeDSLValue("detected_options must be an object.")
+    _require_text(options.get("encoding"), "detected_options.encoding")
+    delimiter = options.get("delimiter")
+    # The tab delimiter is the one control character a delimiter may be.
+    if delimiter != "\t":
+        _require_text(delimiter, "detected_options.delimiter")
+
+    rules = dsl.get("rules", []) or []
+    if not isinstance(rules, list):
+        raise UnsafeDSLValue("rules must be a list.")
+    for index, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            raise UnsafeDSLValue(f"rules[{index}] must be an object.")
+        where = f"rules[{index}]"
+        for field in ("type", "column", "column1", "column2", "value", "expected_type"):
+            _require_text(rule.get(field), f"{where}.{field}")
+        for field in ("columns", "referenced_columns"):
+            names = rule.get(field)
+            if names is None:
+                continue
+            if not isinstance(names, list):
+                raise UnsafeDSLValue(f"{where}.{field} must be a list.")
+            for name in names:
+                _require_text(name, f"{where}.{field}")
+        for field in ("min", "max", "min_freq", "max_freq", "tolerance"):
+            _require_number(rule.get(field), f"{where}.{field}")
+        operator = rule.get("operator")
+        if operator is not None and operator not in _OPERATORS:
+            raise UnsafeDSLValue(f"{where}.operator must be one of {sorted(_OPERATORS)}.")
+        _require_text(rule.get("format"), f"{where}.format", _UNSAFE_PATTERN)
+        if rule.get("type") == "format" and isinstance(rule.get("format"), str):
+            # A custom format goes into an f-string message unescaped.
+            if re.search(r"[{}]", rule["format"]) or rule["format"].endswith("\\"):
+                raise UnsafeDSLValue(f"{where}.format cannot contain braces or end in a backslash.")
+        _require_text(rule.get("pattern"), f"{where}.pattern", _UNSAFE_PATTERN)
+        if isinstance(rule.get("pattern"), str) and rule["pattern"].endswith("\\") and not rule[
+            "pattern"
+        ].endswith("\\\\"):
+            raise UnsafeDSLValue(f"{where}.pattern cannot end in a single backslash.")
+        # The expression is escaped where it is written; its displayed source
+        # goes into an f-string as is.
+        _require_text(rule.get("expression"), f"{where}.expression", _UNSAFE_PATTERN)
+        if isinstance(rule.get("expression"), str) and re.search(r"[{}]", rule["expression"]):
+            raise UnsafeDSLValue(f"{where}.expression cannot contain braces.")
+        _require_text(rule.get("expression_source"), f"{where}.expression_source")
+
 
 def _anchor_regex(pattern: str) -> str:
     """Transforma um padrão de busca em casamento total.
@@ -37,7 +143,12 @@ _CONVERSORES_DE_TIPO = {
 
 
 def generate_pyspark_code(dsl):
-    """Generates PySpark code from the DSL and formats it for Google Colab."""
+    """Generates PySpark code from the DSL and formats it for Google Colab.
+
+    Raises UnsafeDSLValue (a ValueError) for a DSL whose names or values
+    would break out of the literals they are written into.
+    """
+    check_dsl_is_safe(dsl)
     dataset_name = dsl.get("dataset", {}).get("name", "data")
     data_format = dsl.get("dataset", {}).get("format", "").lower()
     has_header = dsl.get("dataset", {}).get("has_header", False)

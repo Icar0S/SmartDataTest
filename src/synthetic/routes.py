@@ -1,14 +1,16 @@
 """Flask routes for Synthetic Data Generation."""
 
 import time
-import uuid
 
 import pandas as pd
 from flask import Blueprint, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
+from errors import internal_error
 from limiter import limit_for, limiter
+from ownership import claim, new_session_id, owned_session_dir
+from spreadsheet_safety import neutralize_formulas
 
 from .config import SyntheticConfig
 from .generator import SyntheticDataGenerator
@@ -41,16 +43,13 @@ config.storage_path.mkdir(parents=True, exist_ok=True)
 
 @synth_bp.route("/health", methods=["GET"])
 def health_check():
-    """Health check endpoint."""
-    return jsonify(
-        {
-            "status": "ok",
-            "message": "Synthetic Data Generation service is running",
-            "provider": config.llm_provider,
-            "model": config.llm_model,
-            "max_rows": config.max_rows,
-        }
-    )
+    """Health check endpoint.
+
+    Public (see src/auth/api_token.py), so it says only that the service is up:
+    the LLM provider, the model and the limits are of use to nobody but someone
+    sizing an attack.
+    """
+    return jsonify({"status": "ok", "message": "Synthetic Data Generation service is running"})
 
 
 @synth_bp.route("/preview", methods=["POST"])
@@ -89,6 +88,7 @@ def preview():
             num_rows=min(num_rows, 100),  # Cap at 100 for preview
             locale=locale,
             seed=seed,
+            deadline=start_time + config.request_timeout,
         )
 
         duration = time.time() - start_time
@@ -106,8 +106,8 @@ def preview():
             }
         )
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "synth.preview")
 
 
 @synth_bp.route("/generate", methods=["POST"])
@@ -144,13 +144,16 @@ def generate():
         locale = data.get("locale", "pt_BR")
         seed = data.get("seed")
 
-        # Create session directory
-        session_id = str(uuid.uuid4())
+        # Create session directory, recording who it belongs to
+        session_id = new_session_id()
         session_path = config.storage_path / session_id
-        session_path.mkdir(parents=True, exist_ok=True)
+        claim(session_path)
 
-        # Generate data in batches
+        # Generate data in batches. After SYNTH_REQUEST_TIMEOUT seconds no new
+        # LLM call is started and the remaining rows come from the mock
+        # generator, so one request cannot hold the model for hours.
         start_time = time.time()
+        deadline = start_time + config.request_timeout
         all_records = []
         all_logs = []
 
@@ -158,7 +161,7 @@ def generate():
             # Generate all at once for small datasets
             all_logs.append(f"Generating {num_rows} rows in single batch...")
             records, logs = generator.generate_batch(
-                schema=schema, num_rows=num_rows, locale=locale, seed=seed
+                schema=schema, num_rows=num_rows, locale=locale, seed=seed, deadline=deadline
             )
             all_records.extend(records)
             all_logs.extend(logs)
@@ -175,7 +178,11 @@ def generate():
                 batch_seed = seed + batch_num if seed is not None else None
 
                 records, logs = generator.generate_batch(
-                    schema=schema, num_rows=batch_rows, locale=locale, seed=batch_seed
+                    schema=schema,
+                    num_rows=batch_rows,
+                    locale=locale,
+                    seed=batch_seed,
+                    deadline=deadline,
                 )
 
                 all_records.extend(records)
@@ -197,10 +204,10 @@ def generate():
         # Save to file
         if file_type == "csv":
             output_file = session_path / "dataset.csv"
-            df.to_csv(output_file, index=False)
+            neutralize_formulas(df).to_csv(output_file, index=False)
         elif file_type == "xlsx":
             output_file = session_path / "dataset.xlsx"
-            df.to_excel(output_file, index=False, engine="openpyxl")
+            neutralize_formulas(df).to_excel(output_file, index=False, engine="openpyxl")
         elif file_type == "json":
             output_file = session_path / "dataset.json"
             # Use JSON Lines for large datasets
@@ -249,10 +256,8 @@ def generate():
             }
         )
 
-    except Exception as e:
-        import traceback
-
-        return jsonify({"error": str(e), "traceback": traceback.format_exc()}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "synth.generate")
 
 
 @synth_bp.route("/download/<session_id>/<filename>", methods=["GET"])
@@ -274,11 +279,13 @@ def download(session_id: str, filename: str):
         )
 
         # Sanitize inputs
-        session_id = secure_filename(session_id)
         filename = secure_filename(filename)
+        session_path = owned_session_dir(config.storage_path, session_id)
+        if session_path is None or not filename.startswith("dataset."):
+            return jsonify({"error": "File not found"}), 404
 
         # Build file path
-        file_path = config.storage_path / session_id / filename
+        file_path = session_path / filename
 
         if not file_path.exists():
             return jsonify({"error": "File not found"}), 404
@@ -326,11 +333,11 @@ def download(session_id: str, filename: str):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
 
-        # Ensure CORS allows the download
-        response.headers["Access-Control-Allow-Origin"] = "*"
+        # The allowlisted origin is added by flask-cors (src/api.py). A fixed
+        # "*" here made flask-cors skip the response and answer any site.
         response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
 
         return response
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        return internal_error(e, "synth.download")

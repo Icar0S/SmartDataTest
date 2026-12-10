@@ -1,6 +1,22 @@
 """Validators for synthetic data generation schemas and requests."""
 
+import json
+import os
+import re
 from typing import Any, Dict, List, Tuple
+
+# Everything in a column definition is written into the LLM prompt, so its size
+# is the cost of every call made for the request. Kept well above what the
+# generator form produces.
+MAX_COLUMN_NAME_CHARS = 64
+MAX_COLUMN_OPTIONS_CHARS = 2000
+
+# Rows x columns held in memory before the file is written. The row limit alone
+# allowed 1,000,000 rows of 50 columns, beyond what the container can hold.
+MAX_CELLS = int(os.getenv("SYNTH_MAX_CELLS", "5000000"))
+
+# A locale is written into the prompt too; only the shape of one is accepted.
+_LOCALE = re.compile(r"[a-z]{2,3}(_[A-Z]{2})?")
 
 SUPPORTED_TYPES = {
     "string",
@@ -37,6 +53,10 @@ def validate_schema(schema: Dict[str, Any]) -> Tuple[bool, List[str]]:
         errors.append("Schema is required")
         return False, errors
 
+    if not isinstance(schema, dict):
+        errors.append("Schema must be an object")
+        return False, errors
+
     if "columns" not in schema:
         errors.append("Schema must have 'columns' key")
         return False, errors
@@ -71,6 +91,9 @@ def validate_schema(schema: Dict[str, Any]) -> Tuple[bool, List[str]]:
         if not name or not isinstance(name, str):
             errors.append(f"Column {i} has invalid name")
             continue
+        if len(name) > MAX_COLUMN_NAME_CHARS:
+            errors.append(f"Column {i}: name longer than {MAX_COLUMN_NAME_CHARS} characters")
+            continue
 
         if name in column_names:
             errors.append(f"Duplicate column name: {name}")
@@ -92,6 +115,15 @@ def validate_schema(schema: Dict[str, Any]) -> Tuple[bool, List[str]]:
         options = col.get("options", {})
         if not isinstance(options, dict):
             errors.append(f"Column '{name}' options must be a dictionary")
+            continue
+        try:
+            options_size = len(json.dumps(options, default=str))
+        except (TypeError, ValueError):
+            options_size = MAX_COLUMN_OPTIONS_CHARS + 1
+        if options_size > MAX_COLUMN_OPTIONS_CHARS:
+            errors.append(
+                f"Column '{name}': options longer than {MAX_COLUMN_OPTIONS_CHARS} characters"
+            )
             continue
 
         # Type-specific validation
@@ -116,6 +148,15 @@ def validate_schema(schema: Dict[str, Any]) -> Tuple[bool, List[str]]:
     return len(errors) == 0, errors
 
 
+def _validate_locale_and_seed(data: Dict[str, Any], errors: List[str]) -> None:
+    locale = data.get("locale", "pt_BR")
+    if not isinstance(locale, str) or not _LOCALE.fullmatch(locale):
+        errors.append("'locale' must look like pt_BR or en_US")
+    seed = data.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        errors.append("'seed' must be an integer")
+
+
 def validate_generate_request(data: Dict[str, Any], max_rows: int) -> Tuple[bool, List[str]]:
     """Validate dataset generation request.
 
@@ -126,11 +167,14 @@ def validate_generate_request(data: Dict[str, Any], max_rows: int) -> Tuple[bool
     Returns:
         Tuple of (is_valid, error_messages)
     """
+    if not isinstance(data, dict):
+        return False, ["Request body must be a JSON object"]
     errors = []
 
     # Validate schema
     schema_valid, schema_errors = validate_schema(data.get("schema", {}))
     errors.extend(schema_errors)
+    _validate_locale_and_seed(data, errors)
 
     # Validate rows
     if "rows" not in data:
@@ -143,6 +187,13 @@ def validate_generate_request(data: Dict[str, Any], max_rows: int) -> Tuple[bool
             errors.append("'rows' must be at least 1")
         elif rows > max_rows:
             errors.append(f"'rows' must not exceed {max_rows:,}")
+        elif schema_valid:
+            cells = rows * len(data["schema"]["columns"])
+            if cells > MAX_CELLS:
+                errors.append(
+                    f"rows x columns must not exceed {MAX_CELLS:,}; "
+                    "generate fewer rows or fewer columns"
+                )
 
     # Validate file type
     if "fileType" in data:
@@ -173,11 +224,14 @@ def validate_preview_request(data: Dict[str, Any]) -> Tuple[bool, List[str]]:
     Returns:
         Tuple of (is_valid, error_messages)
     """
+    if not isinstance(data, dict):
+        return False, ["Request body must be a JSON object"]
     errors = []
 
     # Validate schema
     schema_valid, schema_errors = validate_schema(data.get("schema", {}))
     errors.extend(schema_errors)
+    _validate_locale_and_seed(data, errors)
 
     # Validate rows (should be small for preview)
     if "rows" in data:

@@ -44,6 +44,11 @@ RETENCAO_DIAS=14
 # garante que o docker do OrbStack está no PATH mesmo rodando via launchd
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.orbstack/bin:$PATH"
 
+# Tudo o que este script cria (dumps, tar.gz com uploads, bancos com e-mails e
+# hashes) fica legível só pelo dono. Sem isto os arquivos saíam 644: qualquer
+# outra conta ou processo da máquina lia os backups.
+umask 077
+
 mkdir -p "$DEST"
 
 OUT="$DEST/dataforgetest-$STAMP.tar.gz"

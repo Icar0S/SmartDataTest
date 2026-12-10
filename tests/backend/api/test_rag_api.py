@@ -80,29 +80,16 @@ class TestRAGAPIEndpoints(unittest.TestCase):
         else:
             print(f"⚠ Chat POST endpoint error: {data.get('error', 'Unknown')}")
 
-    def test_chat_get_endpoint_requires_message(self):
-        """Test GET /api/rag/chat requires message parameter."""
-        response = self.client.get("/api/rag/chat")
-        # EventSource endpoint should return error or handle gracefully
-        self.assertIn(response.status_code, [200, 400, 500])
-        print("✓ Chat GET endpoint responds to missing message")
+    def test_chat_get_endpoint_is_gone(self):
+        """GET /api/rag/chat no longer exists.
 
-    def test_chat_get_endpoint_with_message(self):
-        """Test GET /api/rag/chat with message (EventSource endpoint)."""
+        It carried the question in the query string, so every proxy and access
+        log kept a copy of what people asked. The frontend uses POST
+        /api/rag/chat-stream.
+        """
         response = self.client.get("/api/rag/chat?message=test")
-
-        # Should return streaming response or error
-        self.assertIn(response.status_code, [200, 500])
-
-        if response.status_code == 200:
-            # Check content type for event stream
-            content_type = response.headers.get("Content-Type", "")
-            if "text/event-stream" in content_type:
-                print("✓ Chat GET endpoint configured for EventSource")
-            else:
-                print(f"⚠ Content-Type is: {content_type}")
-        else:
-            print("⚠ Chat GET endpoint error")
+        self.assertEqual(response.status_code, 405)
+        print("✓ Chat GET endpoint removed")
 
     def test_sources_endpoint(self):
         """Test GET /api/rag/sources endpoint."""
@@ -177,8 +164,8 @@ class TestRAGAPIResponseFormat(unittest.TestCase):
             print("✓ Chat response structure matches frontend expectations")
 
     def test_streaming_response_format(self):
-        """Test streaming response format for EventSource."""
-        response = self.client.get("/api/rag/chat?message=test")
+        """Test streaming response format of the chat stream."""
+        response = self.client.post("/api/rag/chat-stream", json={"message": "test"})
 
         if response.status_code == 200:
             content_type = response.headers.get("Content-Type", "")
@@ -266,7 +253,7 @@ class TestFrontendBackendIntegration(unittest.TestCase):
         """Test that API URLs match frontend expectations."""
         expected_endpoints = [
             "/api/rag/chat",  # POST for non-streaming
-            "/api/rag/chat",  # GET for EventSource streaming
+            "/api/rag/chat-stream",  # POST for streaming
             "/api/rag/health",  # Health check
             "/api/rag/sources",  # List sources
             "/api/rag/upload",  # Upload documents
@@ -275,19 +262,6 @@ class TestFrontendBackendIntegration(unittest.TestCase):
         print("✓ Expected API endpoints defined:")
         for endpoint in expected_endpoints:
             print(f"  - {endpoint}")
-
-    def test_eventsource_url_format(self):
-        """Test EventSource URL format."""
-        # Frontend uses: new EventSource(`/api/rag/chat?message=${encodeURIComponent(userMessage)}`)
-        test_message = "What is data quality?"
-        from urllib.parse import quote
-
-        expected_url = f"/api/rag/chat?message={quote(test_message)}"
-        print(f"✓ EventSource URL format: {expected_url}")
-
-        # Verify URL encoding works
-        self.assertNotIn(" ", expected_url)
-        self.assertIn("message=", expected_url)
 
 
 def run_api_test_suite():

@@ -10,6 +10,48 @@ by the CD pipeline when a pull request reaches `main`; a section written here
 beforehand becomes the notes of that release. See
 [docs/VERSIONAMENTO.md](docs/VERSIONAMENTO.md).
 
+## [2.1.1]
+
+Fixes from a security audit of the platform (14 common flaws, plus the server).
+Nothing changes for someone using the interface as intended.
+
+### Security
+- Uploads, results and generated datasets belong to the account that created
+  them. Accuracy, gold, metrics, synthetic data and checklist runs check the
+  owner on every read, change and download; another account gets 404
+- A `sessionId` is only accepted in the form the server issues (uuid4) and can
+  no longer point outside the feature's directory (path traversal in accuracy,
+  gold and metrics)
+- Adding documents to the shared RAG knowledge base (`POST /api/rag/upload`)
+  requires an operator. Any approved account could add text that was quoted to,
+  and put in the prompt of, every other user
+- Retrieved documents and the question are delimited in the LLM prompt and
+  marked as data, not instructions
+- Generated PySpark refuses column names and values that would break out of
+  their string literals and run code in the user's notebook
+- Exported CSV and XLSX files neutralize cells that would run as spreadsheet
+  formulas (function calls and DDE links); ordinary values are kept as they are
+- Errors return a generic message and a reference instead of exception text or a
+  traceback; `/api/synth/health` no longer reveals provider, model or limits
+- Chat answers open links in a new tab without referrer and never load images
+- Ceilings on what one request may cost: synthetic rows x columns and a time
+  budget for LLM calls, accuracy tolerance and column lists, gold chunk size,
+  chat message length, checklist marks and report contents, and the
+  uncompressed size of Parquet and XLSX files before pandas loads them
+- Session directories untouched for 24 hours are removed
+  (`STORAGE_RETENTION_HOURS`)
+- Backups are created readable by their owner only; the development compose file
+  publishes ports on 127.0.0.1; `pip` no longer skips TLS verification for PyPI;
+  `.env.*` files are ignored by Git
+
+### Removed
+- `GET /api/rag/chat`, which carried the question in the URL and therefore into
+  access logs. Nothing used it: the frontend sends `POST /api/rag/chat-stream`
+
+### Changed
+- Sessions and checklist runs created before this version have no recorded owner
+  and can no longer be opened
+
 ## [2.0.0]
 
 Sign-in with Google. The old login was a list of users and passwords compared in
